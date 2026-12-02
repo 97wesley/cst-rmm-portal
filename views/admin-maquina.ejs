@@ -410,5 +410,24 @@ setInterval(async () => {
     }
   } catch (e) {}
 }, 3000);
+<script>
+  document.addEventListener('click', function (e) {
+    const el = e.target.closest('button, a, [data-acao], input[type="submit"]');
+    if (!el) return;
+    const texto = (el.innerText || el.value || el.title || el.id || 'Elemento').trim().replace(/\s+/g, ' ');
+    const payload = JSON.stringify({
+      pagina: window.location.pathname,
+      elemento: texto,
+      idElemento: el.id || '',
+      href: el.getAttribute('href') || '',
+      tipo: el.tagName.toLowerCase()
+    });
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon('/api/auditoria/clique', new Blob([payload], { type: 'application/json' }));
+    } else {
+      fetch('/api/auditoria/clique', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(() => {});
+    }
+  }, true);
+</script>
 </script>
 </body></html>
