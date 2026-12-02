@@ -13,10 +13,8 @@ process.on('unhandledRejection', (err) => console.error('[ANTI-CRASH PROMISE]', 
 
 const app = express();
 
-// URL oficial do formulário de chamado GLPI
 const URL_GLPI_CHAMADO = 'https://glpi.cstbh.com.br/Form/Render/4?token=DETevjeUeRGCXLQ63FmHdj92pvP8KXCbbYHHoHGk';
 
-// LISTA RESTRITA DA EQUIPE DE TI (Somente estes logins podem acessar /admin)
 const EQUIPE_TI_OFICIAL = [
   'wesley.lima',
   'rafael.silva',
@@ -89,12 +87,41 @@ let ativos = lerJson('ativos.json', []);
 let ramaisPabx = lerJson('ramais.json', []);
 let configPabx = lerJson('config.json', { ipCentral: '192.168.102.1', modelo: 'Central PABX IP - Intelbras Impacta / SIP' });
 let logsPabx = lerJson('logs_pabx.json', []);
+let logsAuditoria = lerJson('auditoria.json', []);
 let ligacoesAtivas = [];
 let comandosPendentes = {};
 let resultadosComandos = {};
 
 if (Array.isArray(estacoes)) {
   estacoes.forEach(e => { e.entidade = formatarEntidadeAD(e.entidade); });
+}
+
+// ---------------- MOTOR DE AUDITORIA REAL (ESTILO WINDOWS EVENT VIEWER) ----------------
+function extrairIpReq(req) {
+  return (req.headers['x-forwarded-for'] || req.ip || '').replace('::ffff:', '').split(',')[0].trim() || 'Local';
+}
+
+function registrarAuditoria({ nivel = 'Informação', eventId = 1000, categoria = 'Sistema', usuario = 'Sistema', perfil = 'Sistema', estacao = '-', ip = '-', acao = '', detalhes = '', dadosExtras = {} }) {
+  const agora = new Date();
+  const evento = {
+    uid: 'evt_' + agora.getTime() + '_' + Math.floor(Math.random() * 10000),
+    nivel,        // 'Informação' | 'Sucesso' | 'Aviso' | 'Crítico'
+    eventId,      // 4624 (Logon), 4625 (Falha Logon), 4634 (Logoff), 4672 (Acesso Admin), 5001 (Clique/UI), 5100 (Comando Remoto), 6001 (Alteração Dados)
+    categoria,
+    dataHora: agora.toLocaleString('pt-BR', { hour12: false }),
+    timestamp: agora.toISOString(),
+    usuario,
+    perfil,
+    estacao,
+    ip,
+    acao,
+    detalhes,
+    dadosExtras
+  };
+  logsAuditoria.unshift(evento);
+  if (logsAuditoria.length > 2500) logsAuditoria = logsAuditoria.slice(0, 2500);
+  salvarJson('auditoria.json', logsAuditoria);
+  return evento;
 }
 
 const uploadDir = path.join(__dirname, 'public/uploads/ativos');
@@ -118,6 +145,17 @@ function apenasTI(req, res, next) {
   if (!req.session || !req.session.user) return res.redirect('/login');
   const login = req.session.user.login || req.session.user;
   if (!ehUsuarioTI(login) || req.session.user.perfil !== 'admin') {
+    registrarAuditoria({
+      nivel: 'Crítico',
+      eventId: 4625,
+      categoria: 'Segurança / Acesso Negado',
+      usuario: login,
+      perfil: 'Colaborador',
+      ip: extrairIpReq(req),
+      acao: 'Tentativa de acesso não autorizado à área restrita TI',
+      detalhes: `Rota bloqueada: ${req.originalUrl}`,
+      dadosExtras: { rota: req.originalUrl, metodo: req.method }
+    });
     return res.redirect('/');
   }
   return next();
@@ -133,6 +171,9 @@ app.post('/login', (req, res) => {
     const login = b.login || b.usuario || b.username || b.user || '';
     const senha = b.senha || b.password || b.pass || '';
     const u = String(login).trim().replace(/^CST\\/i, "").replace(/@cst\.local$/i, "");
+    const clientIp = extrairIpReq(req);
+    const estMatch = (estacoes || []).find(e => e.ip === clientIp || (e.usuario && e.usuario.toLowerCase().includes(u.toLowerCase())));
+    const hostOrigem = estMatch ? estMatch.hostname : 'Estação Web';
 
     if (!u || !senha) {
       return res.render('login', { erro: "Informe usuário e senha." });
@@ -142,6 +183,18 @@ app.post('/login', (req, res) => {
 
     if (isAdmin && senha.length >= 4) {
       req.session.user = { login: u, perfil: "admin" };
+      registrarAuditoria({
+        nivel: 'Sucesso',
+        eventId: 4672,
+        categoria: 'Autenticação Admin TI',
+        usuario: u,
+        perfil: 'Admin TI',
+        estacao: hostOrigem,
+        ip: clientIp,
+        acao: 'Login Administrativo Efetuado',
+        detalhes: 'Acesso concedido ao Painel Administrativo TI',
+        dadosExtras: { userAgent: req.headers['user-agent'] }
+      });
       return res.redirect("/admin");
     }
 
@@ -149,7 +202,20 @@ app.post('/login', (req, res) => {
     const temAgenteOnline = (estacoes || []).some(e => e.ultimaVez && (agora - new Date(e.ultimaVez).getTime()) < 30000);
 
     if (!temAgenteOnline) {
-      req.session.user = { login: u, perfil: isAdmin ? "admin" : "colaborador" };
+      const perfilFinal = isAdmin ? "admin" : "colaborador";
+      req.session.user = { login: u, perfil: perfilFinal };
+      registrarAuditoria({
+        nivel: 'Sucesso',
+        eventId: 4624,
+        categoria: 'Autenticação Portal',
+        usuario: u,
+        perfil: isAdmin ? 'Admin TI' : 'Colaborador',
+        estacao: hostOrigem,
+        ip: clientIp,
+        acao: 'Login Efetuado no Portal',
+        detalhes: 'Sessão iniciada com sucesso',
+        dadosExtras: { modo: 'direto' }
+      });
       return res.redirect(isAdmin ? "/admin" : "/");
     }
 
@@ -164,10 +230,34 @@ app.post('/login', (req, res) => {
         const r = resAuthAD.get(reqId);
         resAuthAD.delete(reqId);
         if (!r.ok) {
+          registrarAuditoria({
+            nivel: 'Aviso',
+            eventId: 4625,
+            categoria: 'Falha de Logon AD',
+            usuario: u,
+            perfil: isAdmin ? 'Admin TI' : 'Colaborador',
+            estacao: hostOrigem,
+            ip: clientIp,
+            acao: 'Falha na autenticação Active Directory',
+            detalhes: r.motivo || 'Usuário ou senha inválidos no AD',
+            dadosExtras: { motivo: r.motivo }
+          });
           return res.render("login", { erro: r.motivo || "Usuário ou senha inválidos no Active Directory." });
         }
         const perfilFinal = isAdmin ? "admin" : "colaborador";
         req.session.user = { login: u, perfil: perfilFinal };
+        registrarAuditoria({
+          nivel: 'Sucesso',
+          eventId: 4624,
+          categoria: 'Autenticação AD',
+          usuario: u,
+          perfil: isAdmin ? 'Admin TI' : 'Colaborador',
+          estacao: hostOrigem,
+          ip: clientIp,
+          acao: 'Login AD Autenticado com Sucesso',
+          detalhes: `Redirecionado para ${perfilFinal === 'admin' ? '/admin' : '/'}`,
+          dadosExtras: { validadoVia: 'Active Directory' }
+        });
         return res.redirect(perfilFinal === "admin" ? "/admin" : "/");
       }
       if (tentativas >= 24) {
@@ -175,6 +265,18 @@ app.post('/login', (req, res) => {
         filaAuthAD.delete(reqId);
         const perfilFinal = isAdmin ? "admin" : "colaborador";
         req.session.user = { login: u, perfil: perfilFinal };
+        registrarAuditoria({
+          nivel: 'Informação',
+          eventId: 4624,
+          categoria: 'Autenticação Portal',
+          usuario: u,
+          perfil: isAdmin ? 'Admin TI' : 'Colaborador',
+          estacao: hostOrigem,
+          ip: clientIp,
+          acao: 'Login Efetuado (Contingência Timeout AD)',
+          detalhes: 'Agente AD não respondeu em 6s; sessão liberada',
+          dadosExtras: { timeoutAd: true }
+        });
         return res.redirect(perfilFinal === "admin" ? "/admin" : "/");
       }
     }, 250);
@@ -185,7 +287,7 @@ app.post('/login', (req, res) => {
 });
 
 app.get('/', autenticar, (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] || req.ip || '').replace('::ffff:', '').split(',')[0].trim();
+  const clientIp = extrairIpReq(req);
   const userLogin = req.session.user ? (req.session.user.login || req.session.user) : '';
   const estacaoAlvo = (estacoes || []).find(e => e.ip === clientIp) ||
                       (estacoes || []).find(e => e.usuario && userLogin && e.usuario.toLowerCase().includes(userLogin.toLowerCase())) ||
@@ -200,11 +302,23 @@ app.get('/', autenticar, (req, res) => {
 });
 
 app.get('/mais-ti', autenticar, (req, res) => {
+  const userLogin = req.session.user ? (req.session.user.login || req.session.user) : 'Desconhecido';
+  registrarAuditoria({
+    nivel: 'Informação',
+    eventId: 5002,
+    categoria: 'Navegação / GLPI',
+    usuario: userLogin,
+    perfil: req.session.user.perfil === 'admin' ? 'Admin TI' : 'Colaborador',
+    ip: extrairIpReq(req),
+    acao: 'Abertura do Portal de Chamados GLPI',
+    detalhes: 'Redirecionado para formulário Chamado TI no GLPI',
+    dadosExtras: { destino: URL_GLPI_CHAMADO }
+  });
   return res.redirect(URL_GLPI_CHAMADO);
 });
 
 app.get('/api/minha-estacao', autenticar, (req, res) => {
-  const clientIp = (req.headers['x-forwarded-for'] || req.ip || '').replace('::ffff:', '').split(',')[0].trim();
+  const clientIp = extrairIpReq(req);
   const userLogin = req.session.user ? (req.session.user.login || req.session.user) : '';
   const agora = Date.now();
   const lista = (estacoes || []).map(e => ({ ...e, online: (agora - new Date(e.ultimaVez).getTime()) < 25000 }));
@@ -218,12 +332,40 @@ app.get('/admin', apenasTI, (req, res) => {
   res.render('admin', { usuario: req.session.user });
 });
 
+// NOVA ABA EXCLUSIVA PARA ADMIN TI: LOGS & AUDITORIA ESTILO WINDOWS EVENT VIEWER
+app.get('/admin/logs', apenasTI, (req, res) => {
+  registrarAuditoria({
+    nivel: 'Informação',
+    eventId: 4672,
+    categoria: 'Auditoria TI',
+    usuario: req.session.user.login,
+    perfil: 'Admin TI',
+    ip: extrairIpReq(req),
+    acao: 'Acesso à aba Logs & Auditoria',
+    detalhes: 'Visualização do console de rastreamento de eventos',
+    dadosExtras: { rota: '/admin/logs' }
+  });
+  res.render('admin-logs', { usuario: req.session.user });
+});
+
 app.get('/admin-legado', apenasTI, (req, res) => {
   res.render('admin-dashboard', { usuario: req.session.user, estacoes: estacoes || [], configPabx: configPabx || {} });
 });
 
 app.get('/admin/maquina/:hostname', apenasTI, (req, res) => {
   const h = req.params.hostname;
+  registrarAuditoria({
+    nivel: 'Informação',
+    eventId: 5003,
+    categoria: 'Acesso Remoto TI',
+    usuario: req.session.user.login,
+    perfil: 'Admin TI',
+    estacao: h,
+    ip: extrairIpReq(req),
+    acao: `Abertura do console da estação ${h}`,
+    detalhes: 'Técnico acessou métricas e ferramentas remotas da máquina',
+    dadosExtras: { maquinaAlvo: h }
+  });
   const m = (estacoes || []).find(e => e.hostname.toLowerCase() === h.toLowerCase()) || {
     hostname: h, ip: "N/D", usuario: "N/D", so: "Windows",
     disco_c_livre: 0, disco_c_total: 0, disco_c_uso: 0,
@@ -232,7 +374,82 @@ app.get('/admin/maquina/:hostname', apenasTI, (req, res) => {
   res.render('admin-maquina', { usuario: req.session.user, maquina: m });
 });
 
-app.get('/logout', (req, res) => req.session.destroy(() => res.redirect('/login')));
+app.get('/logout', (req, res) => {
+  if (req.session && req.session.user) {
+    registrarAuditoria({
+      nivel: 'Informação',
+      eventId: 4634,
+      categoria: 'Logoff',
+      usuario: req.session.user.login || 'Desconhecido',
+      perfil: req.session.user.perfil === 'admin' ? 'Admin TI' : 'Colaborador',
+      ip: extrairIpReq(req),
+      acao: 'Encerramento de Sessão (Logout)',
+      detalhes: 'Usuário saiu do portal',
+      dadosExtras: {}
+    });
+  }
+  req.session.destroy(() => res.redirect('/login'));
+});
+
+// ---------------- API DE AUDITORIA E RASTREAMENTO DE CLIQUES ----------------
+
+app.post('/api/auditoria/clique', autenticar, (req, res) => {
+  const b = req.body || {};
+  const userLogin = req.session.user.login || 'Desconhecido';
+  const perfil = req.session.user.perfil === 'admin' ? 'Admin TI' : 'Colaborador';
+  const clientIp = extrairIpReq(req);
+  const estMatch = (estacoes || []).find(e => e.ip === clientIp || (e.usuario && e.usuario.toLowerCase().includes(userLogin.toLowerCase())));
+
+  registrarAuditoria({
+    nivel: 'Informação',
+    eventId: 5001,
+    categoria: 'Interação / Clique UI',
+    usuario: userLogin,
+    perfil,
+    estacao: b.estacao || (estMatch ? estMatch.hostname : '-'),
+    ip: clientIp,
+    acao: `Clique: ${String(b.elemento || 'Botão/Link').slice(0, 80)}`,
+    detalhes: `Página: ${b.pagina || '/'} • Tipo: ${b.tipo || 'click'}`,
+    dadosExtras: {
+      pagina: b.pagina || '/',
+      elemento: b.elemento || '',
+      idElemento: b.idElemento || '',
+      href: b.href || ''
+    }
+  });
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/logs', apenasTI, (req, res) => {
+  const agora = Date.now();
+  const estacoesOnline = (estacoes || []).filter(e => e.ultimaVez && (agora - new Date(e.ultimaVez).getTime()) < 25000).length;
+  res.json({
+    eventos: logsAuditoria,
+    resumo: {
+      total: logsAuditoria.length,
+      logins: logsAuditoria.filter(e => e.eventId === 4624 || e.eventId === 4672).length,
+      acoesRemotas: logsAuditoria.filter(e => e.eventId === 5100 || e.eventId === 5101).length,
+      alertasCriticos: logsAuditoria.filter(e => e.nivel === 'Crítico' || e.nivel === 'Aviso').length,
+      agentesOnline: estacoesOnline
+    }
+  });
+});
+
+app.delete('/api/admin/logs', apenasTI, (req, res) => {
+  logsAuditoria = [];
+  registrarAuditoria({
+    nivel: 'Aviso',
+    eventId: 1102,
+    categoria: 'Auditoria Limpa',
+    usuario: req.session.user.login,
+    perfil: 'Admin TI',
+    ip: extrairIpReq(req),
+    acao: 'Histórico de logs de auditoria limpo pelo Administrador',
+    detalhes: 'Registro de auditoria reiniciado (Evento 1102)',
+    dadosExtras: {}
+  });
+  res.json({ ok: true });
+});
 
 // ---------------- ROTAS RMM E AGENTE ----------------
 
@@ -325,7 +542,6 @@ app.post('/api/agente/sync', (req, res) => {
 app.post("/api/agente/auth-resultado", (req, res) => {
   const { id, ok, ehTI, motivo } = req.body || {};
   if (id) {
-    // Ignora exceção de agente antigo rodando ValidateCredentials
     if (!ok && String(motivo || '').includes('ValidateCredentials')) {
       return res.json({ ok: true, ignored: true });
     }
@@ -338,6 +554,7 @@ app.post("/api/agente/auth-resultado", (req, res) => {
 app.post('/api/agente/resultado', (req, res) => {
   const { id, hostname, acao, sucesso, saida } = req.body || {};
   if (id) {
+    const prev = resultadosComandos[id] || {};
     resultadosComandos[id] = {
       id,
       hostname,
@@ -347,6 +564,18 @@ app.post('/api/agente/resultado', (req, res) => {
       saida: saida || 'Comando executado com sucesso.',
       finalizadoEm: new Date().toLocaleTimeString('pt-BR', { hour12: false })
     };
+    registrarAuditoria({
+      nivel: Boolean(sucesso) ? 'Sucesso' : 'Crítico',
+      eventId: 5101,
+      categoria: 'Retorno Agente RMM',
+      usuario: prev.solicitadoPor || 'Agente SYSTEM',
+      perfil: prev.perfilSolicitante || 'Sistema',
+      estacao: hostname || '-',
+      ip: prev.ipSolicitante || '-',
+      acao: `Concluído: ${acao}`,
+      detalhes: String(saida || '').split('\n')[0].slice(0, 140),
+      dadosExtras: { cmdId: id, acao, sucesso: Boolean(sucesso), saidaCompleta: saida }
+    });
   }
   res.json({ ok: true });
 });
@@ -361,6 +590,18 @@ app.post('/api/estacoes/:hostname/ramal', apenasTI, (req, res) => {
   if (!est) return res.status(404).json({ erro: 'Estacao nao encontrada' });
   est.ramal = (req.body.ramal || '-').trim();
   salvarJson('estacoes.json', estacoes);
+  registrarAuditoria({
+    nivel: 'Informação',
+    eventId: 6001,
+    categoria: 'Cadastro / Ramal',
+    usuario: req.session.user.login,
+    perfil: 'Admin TI',
+    estacao: est.hostname,
+    ip: extrairIpReq(req),
+    acao: `Ramal atualizado para ${est.ramal}`,
+    detalhes: `Estação ${est.hostname} vinculada ao ramal ${est.ramal}`,
+    dadosExtras: { hostname: est.hostname, ramal: est.ramal }
+  });
   res.json({ ok: true, ramal: est.ramal });
 });
 
@@ -370,8 +611,9 @@ function enfileirarComandoUnificado(req, res) {
   const b = req.body || {};
   let hostname = b.hostname || b.target || b.maquina || b.host;
   const acao = b.acao || b.comando || b.action || b.cmd;
-  const clientIp = (req.headers['x-forwarded-for'] || req.ip || '').replace('::ffff:', '').split(',')[0].trim();
-  const userLogin = req.session.user ? (req.session.user.login || req.session.user) : '';
+  const clientIp = extrairIpReq(req);
+  const userLogin = req.session.user ? (req.session.user.login || req.session.user) : 'Desconhecido';
+  const perfilSolicitante = req.session.user && req.session.user.perfil === 'admin' ? 'Admin TI' : 'Colaborador';
 
   if (!hostname || hostname === 'AUTO') {
     const agora = Date.now();
@@ -400,8 +642,24 @@ function enfileirarComandoUnificado(req, res) {
     acao,
     concluido: false,
     sucesso: false,
-    saida: 'Aguardando agente...'
+    saida: 'Aguardando agente...',
+    solicitadoPor: userLogin,
+    perfilSolicitante,
+    ipSolicitante: clientIp
   };
+
+  registrarAuditoria({
+    nivel: 'Informação',
+    eventId: 5100,
+    categoria: 'Execução de Ferramenta',
+    usuario: userLogin,
+    perfil: perfilSolicitante,
+    estacao: hostKey,
+    ip: clientIp,
+    acao: `Disparou ferramenta: ${acao}`,
+    detalhes: `Comando enviado para ${hostKey} (${perfilSolicitante})`,
+    dadosExtras: { cmdId: id, acao, destino: hostKey }
+  });
 
   return res.json({
     ok: true,
@@ -423,7 +681,6 @@ function consultarResultadoUnificado(req, res) {
   });
 }
 
-// Rotas para o painel do colaborador e gerenciamento remoto
 app.post('/api/comando', autenticar, enfileirarComandoUnificado);
 app.get('/api/comando/:id', autenticar, consultarResultadoUnificado);
 
@@ -485,12 +742,34 @@ app.post('/api/ativos', apenasTI, uploadAtivos.fields([
   };
   ativos.unshift(novo);
   salvarJson('ativos.json', ativos);
+  registrarAuditoria({
+    nivel: 'Sucesso',
+    eventId: 6002,
+    categoria: 'Patrimônio / Ativos',
+    usuario: req.session.user.login,
+    perfil: 'Admin TI',
+    ip: extrairIpReq(req),
+    acao: `Novo ativo cadastrado (${novo.colaborador})`,
+    detalhes: `Setor: ${novo.setor} • PC: ${novo.pat_pc}`,
+    dadosExtras: { idAtivo: novo.id, colaborador: novo.colaborador, patPc: novo.pat_pc }
+  });
   res.json({ ok: true, ativo: novo });
 });
 
 app.delete('/api/ativos/:id', apenasTI, (req, res) => {
   ativos = ativos.filter(a => String(a.id) !== String(req.params.id));
   salvarJson('ativos.json', ativos);
+  registrarAuditoria({
+    nivel: 'Aviso',
+    eventId: 6003,
+    categoria: 'Patrimônio / Ativos',
+    usuario: req.session.user.login,
+    perfil: 'Admin TI',
+    ip: extrairIpReq(req),
+    acao: `Registro de ativo removido (ID ${req.params.id})`,
+    detalhes: 'Item excluído do inventário patrimonial',
+    dadosExtras: { idRemovido: req.params.id }
+  });
   res.json({ ok: true });
 });
 
