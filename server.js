@@ -60,7 +60,7 @@ app.use(session({
   saveUninitialized: true
 }));
 
-// ---------------- INJETOR AUTOMÁTICO DE MENU ADMIN & RASTREADOR DE CLIQUES ----------------
+// ---------------- INJETOR AUTOMÁTICO DE MENU ADMIN, RASTREADOR E UI DE ATIVOS ----------------
 app.use((req, res, next) => {
   const originalRender = res.render;
   res.render = function (view, options, callback) {
@@ -73,7 +73,7 @@ app.use((req, res, next) => {
         const isAdmin = req.session.user.perfil === 'admin' && ehUsuarioTI(req.session.user.login);
         let injetar = '';
 
-        // Injeta a barra de abas exclusivas da TI no topo do /admin e /admin/maquina
+        // 1. Barra de navegação exclusiva da TI
         if (isAdmin && (view === 'admin' || view === 'admin-maquina' || view === 'admin-dashboard')) {
           injetar += `
             <div id="cst-ti-nav-bar" style="background:#09101f;border-bottom:1px solid #1e293b;padding:10px 24px;display:flex;align-items:center;justify-content:space-between;font-family:'Segoe UI',sans-serif;position:sticky;top:0;z-index:99999;">
@@ -89,7 +89,12 @@ app.use((req, res, next) => {
           `;
         }
 
-        // Injeta rastreador real de cada clique em todas as páginas autenticadas
+        // 2. Melhoria visual dos Ativos (Botão X no modal, remoção de exemplos fictícios, Editar e Excluir)
+        if (isAdmin && (view === 'admin' || view === 'admin-dashboard')) {
+          injetar += `<script src="/js/ativos-manager.js" defer></script>`;
+        }
+
+        // 3. Rastreador real de cliques em todas as telas
         if (view !== 'admin-logs' && view !== 'login') {
           injetar += `
             <script>
@@ -162,11 +167,18 @@ let ligacoesAtivas = [];
 let comandosPendentes = {};
 let resultadosComandos = {};
 
+// Remove automaticamente qualquer registro fictício de exemplo dos ativos
+if (Array.isArray(ativos)) {
+  const antes = ativos.length;
+  ativos = ativos.filter(a => !/^Exemplo\s*[12]/i.test(String(a.colaborador || '').trim()));
+  if (ativos.length !== antes) salvarJson('ativos.json', ativos);
+}
+
 if (Array.isArray(estacoes)) {
   estacoes.forEach(e => { e.entidade = formatarEntidadeAD(e.entidade); });
 }
 
-// ---------------- MOTOR DE AUDITORIA REAL (ESTILO WINDOWS EVENT VIEWER) ----------------
+// ---------------- MOTOR DE AUDITORIA REAL ----------------
 function extrairIpReq(req) {
   return (req.headers['x-forwarded-for'] || req.ip || '').replace('::ffff:', '').split(',')[0].trim() || 'Local';
 }
@@ -761,7 +773,7 @@ app.post('/api/admin/executar', apenasTI, enfileirarComandoUnificado);
 app.get('/api/admin/comando/:id', apenasTI, consultarResultadoUnificado);
 app.get('/api/admin/resultado/:id', apenasTI, consultarResultadoUnificado);
 
-// ---------------- PROCESSOS & INVENTÁRIO ----------------
+// ---------------- PROCESSOS & INVENTÁRIO (ATIVOS REAIS COM EDIÇÃO E EXCLUSÃO) ----------------
 
 app.get('/api/processos-live', apenasTI, (req, res) => {
   const agora = Date.now();
@@ -783,29 +795,44 @@ app.get('/api/processos-live', apenasTI, (req, res) => {
   res.json(registros);
 });
 
-app.get('/api/ativos', apenasTI, (req, res) => res.json(ativos || []));
+app.get('/api/ativos', apenasTI, (req, res) => {
+  const limpos = (ativos || []).filter(a => !/^Exemplo\s*[12]/i.test(String(a.colaborador || '').trim()));
+  res.json(limpos);
+});
 
-app.post('/api/ativos', apenasTI, uploadAtivos.fields([
+const uploadCamposAtivos = uploadAtivos.fields([
   { name: 'foto_pc', maxCount: 1 },
   { name: 'foto_monitor', maxCount: 1 },
+  { name: 'foto_monitor2', maxCount: 1 },
   { name: 'foto_perifericos', maxCount: 1 },
   { name: 'foto_headset', maxCount: 1 },
   { name: 'foto_celular', maxCount: 1 }
-]), (req, res) => {
+]);
+
+app.post('/api/ativos', apenasTI, uploadCamposAtivos, (req, res) => {
   const f = req.files || {};
+  const b = req.body || {};
   const novo = {
     id: 'atv_' + Date.now(),
-    colaborador: req.body.colaborador || '',
-    setor: req.body.setor || '',
-    pat_pc: req.body.pat_pc || '',
+    colaborador: b.colaborador || '',
+    setor: b.setor || '',
+    pat_pc: b.pat_pc || '',
+    modelo_pc: b.modelo_pc || '',
     foto_pc: f.foto_pc ? '/uploads/ativos/' + f.foto_pc[0].filename : '',
-    pat_monitor: req.body.pat_monitor || '',
+    pat_monitor: b.pat_monitor || '',
+    modelo_monitor: b.modelo_monitor || '',
     foto_monitor: f.foto_monitor ? '/uploads/ativos/' + f.foto_monitor[0].filename : '',
-    desc_perifericos: req.body.desc_perifericos || '',
+    pat_monitor2: b.pat_monitor2 || '',
+    modelo_monitor2: b.modelo_monitor2 || '',
+    foto_monitor2: f.foto_monitor2 ? '/uploads/ativos/' + f.foto_monitor2[0].filename : '',
+    pat_perifericos: b.pat_perifericos || '',
+    desc_perifericos: b.desc_perifericos || b.modelo_perifericos || '',
     foto_perifericos: f.foto_perifericos ? '/uploads/ativos/' + f.foto_perifericos[0].filename : '',
-    pat_headset: req.body.pat_headset || '',
+    pat_headset: b.pat_headset || '',
+    modelo_headset: b.modelo_headset || '',
     foto_headset: f.foto_headset ? '/uploads/ativos/' + f.foto_headset[0].filename : '',
-    pat_celular: req.body.pat_celular || '',
+    pat_celular: b.pat_celular || '',
+    modelo_celular: b.modelo_celular || '',
     foto_celular: f.foto_celular ? '/uploads/ativos/' + f.foto_celular[0].filename : '',
     criadoEm: new Date().toLocaleString('pt-BR')
   };
@@ -818,11 +845,59 @@ app.post('/api/ativos', apenasTI, uploadAtivos.fields([
     usuario: req.session.user.login,
     perfil: 'Admin TI',
     ip: extrairIpReq(req),
-    acao: `Novo ativo cadastrado (${novo.colaborador})`,
-    detalhes: `Setor: ${novo.setor} • PC: ${novo.pat_pc}`,
+    acao: `Novo kit de ativos cadastrado (${novo.colaborador})`,
+    detalhes: `Setor: ${novo.setor} • Gabinete: ${novo.pat_pc}`,
     dadosExtras: { idAtivo: novo.id, colaborador: novo.colaborador, patPc: novo.pat_pc }
   });
   res.json({ ok: true, ativo: novo });
+});
+
+app.put('/api/ativos/:id', apenasTI, uploadCamposAtivos, (req, res) => {
+  const idx = ativos.findIndex(a => String(a.id) === String(req.params.id));
+  if (idx === -1) return res.status(404).json({ ok: false, erro: 'Ativo não encontrado.' });
+
+  const atual = ativos[idx];
+  const b = req.body || {};
+  const f = req.files || {};
+
+  ativos[idx] = {
+    ...atual,
+    colaborador: b.colaborador !== undefined ? b.colaborador : atual.colaborador,
+    setor: b.setor !== undefined ? b.setor : atual.setor,
+    pat_pc: b.pat_pc !== undefined ? b.pat_pc : atual.pat_pc,
+    modelo_pc: b.modelo_pc !== undefined ? b.modelo_pc : (atual.modelo_pc || ''),
+    foto_pc: f.foto_pc ? '/uploads/ativos/' + f.foto_pc[0].filename : atual.foto_pc,
+    pat_monitor: b.pat_monitor !== undefined ? b.pat_monitor : atual.pat_monitor,
+    modelo_monitor: b.modelo_monitor !== undefined ? b.modelo_monitor : (atual.modelo_monitor || ''),
+    foto_monitor: f.foto_monitor ? '/uploads/ativos/' + f.foto_monitor[0].filename : atual.foto_monitor,
+    pat_monitor2: b.pat_monitor2 !== undefined ? b.pat_monitor2 : (atual.pat_monitor2 || ''),
+    modelo_monitor2: b.modelo_monitor2 !== undefined ? b.modelo_monitor2 : (atual.modelo_monitor2 || ''),
+    foto_monitor2: f.foto_monitor2 ? '/uploads/ativos/' + f.foto_monitor2[0].filename : (atual.foto_monitor2 || ''),
+    pat_perifericos: b.pat_perifericos !== undefined ? b.pat_perifericos : (atual.pat_perifericos || ''),
+    desc_perifericos: b.desc_perifericos !== undefined ? b.desc_perifericos : (b.modelo_perifericos !== undefined ? b.modelo_perifericos : atual.desc_perifericos),
+    foto_perifericos: f.foto_perifericos ? '/uploads/ativos/' + f.foto_perifericos[0].filename : atual.foto_perifericos,
+    pat_headset: b.pat_headset !== undefined ? b.pat_headset : atual.pat_headset,
+    modelo_headset: b.modelo_headset !== undefined ? b.modelo_headset : (atual.modelo_headset || ''),
+    foto_headset: f.foto_headset ? '/uploads/ativos/' + f.foto_headset[0].filename : atual.foto_headset,
+    pat_celular: b.pat_celular !== undefined ? b.pat_celular : atual.pat_celular,
+    modelo_celular: b.modelo_celular !== undefined ? b.modelo_celular : (atual.modelo_celular || ''),
+    foto_celular: f.foto_celular ? '/uploads/ativos/' + f.foto_celular[0].filename : atual.foto_celular,
+    atualizadoEm: new Date().toLocaleString('pt-BR')
+  };
+
+  salvarJson('ativos.json', ativos);
+  registrarAuditoria({
+    nivel: 'Informação',
+    eventId: 6004,
+    categoria: 'Patrimônio / Ativos',
+    usuario: req.session.user.login,
+    perfil: 'Admin TI',
+    ip: extrairIpReq(req),
+    acao: `Kit de ativos editado (${ativos[idx].colaborador})`,
+    detalhes: `Setor: ${ativos[idx].setor} • Gabinete: ${ativos[idx].pat_pc}`,
+    dadosExtras: { idAtivo: ativos[idx].id }
+  });
+  res.json({ ok: true, ativo: ativos[idx] });
 });
 
 app.delete('/api/ativos/:id', apenasTI, (req, res) => {
