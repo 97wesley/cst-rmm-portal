@@ -60,6 +60,76 @@ app.use(session({
   saveUninitialized: true
 }));
 
+// ---------------- INJETOR AUTOMÁTICO DE MENU ADMIN & RASTREADOR DE CLIQUES ----------------
+app.use((req, res, next) => {
+  const originalRender = res.render;
+  res.render = function (view, options, callback) {
+    originalRender.call(this, view, options, function (err, html) {
+      if (err) {
+        if (callback) return callback(err);
+        return next(err);
+      }
+      if (typeof html === 'string' && req.session && req.session.user) {
+        const isAdmin = req.session.user.perfil === 'admin' && ehUsuarioTI(req.session.user.login);
+        let injetar = '';
+
+        // Injeta a barra de abas exclusivas da TI no topo do /admin e /admin/maquina
+        if (isAdmin && (view === 'admin' || view === 'admin-maquina' || view === 'admin-dashboard')) {
+          injetar += `
+            <div id="cst-ti-nav-bar" style="background:#09101f;border-bottom:1px solid #1e293b;padding:10px 24px;display:flex;align-items:center;justify-content:space-between;font-family:'Segoe UI',sans-serif;position:sticky;top:0;z-index:99999;">
+              <div style="display:flex;align-items:center;gap:12px;">
+                <span style="color:#38bdf8;font-weight:700;font-size:14px;margin-right:8px;">🛡️ CST RMM • Central TI</span>
+                <a href="/admin" style="text-decoration:none;padding:6px 14px;border-radius:8px;font-size:13px;font-weight:600;color:#38bdf8;background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.4);">📊 Painel Admin</a>
+                <a href="/admin/logs" style="text-decoration:none;padding:6px 14px;border-radius:8px;font-size:13px;font-weight:600;color:#e2e8f0;background:#1e293b;border:1px solid #334155;">📋 Logs & Auditoria</a>
+              </div>
+              <div style="font-size:12px;color:#94a3b8;">
+                Admin: <strong style="color:#f8fafc;">${req.session.user.login}</strong>
+              </div>
+            </div>
+          `;
+        }
+
+        // Injeta rastreador real de cada clique em todas as páginas autenticadas
+        if (view !== 'admin-logs' && view !== 'login') {
+          injetar += `
+            <script>
+              document.addEventListener('click', function (e) {
+                const el = e.target.closest('button, a, [data-acao], input[type="submit"]');
+                if (!el) return;
+                const texto = (el.innerText || el.value || el.title || el.id || 'Elemento').trim().replace(/\\s+/g, ' ');
+                const payload = JSON.stringify({
+                  pagina: window.location.pathname,
+                  elemento: texto,
+                  idElemento: el.id || '',
+                  href: el.getAttribute('href') || '',
+                  tipo: el.tagName.toLowerCase()
+                });
+                if (navigator.sendBeacon) {
+                  navigator.sendBeacon('/api/auditoria/clique', new Blob([payload], { type: 'application/json' }));
+                } else {
+                  fetch('/api/auditoria/clique', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(function(){});
+                }
+              }, true);
+            </script>
+          `;
+        }
+
+        if (injetar) {
+          if (html.includes('<body')) {
+            html = html.replace(/(<body[^>]*>)/i, `$1\n${injetar}`);
+          } else {
+            html = injetar + html;
+          }
+        }
+      }
+
+      if (callback) return callback(null, html);
+      res.send(html);
+    });
+  };
+  next();
+});
+
 const DATA_DIR = path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -105,8 +175,8 @@ function registrarAuditoria({ nivel = 'Informação', eventId = 1000, categoria 
   const agora = new Date();
   const evento = {
     uid: 'evt_' + agora.getTime() + '_' + Math.floor(Math.random() * 10000),
-    nivel,        // 'Informação' | 'Sucesso' | 'Aviso' | 'Crítico'
-    eventId,      // 4624 (Logon), 4625 (Falha Logon), 4634 (Logoff), 4672 (Acesso Admin), 5001 (Clique/UI), 5100 (Comando Remoto), 6001 (Alteração Dados)
+    nivel,
+    eventId,
     categoria,
     dataHora: agora.toLocaleString('pt-BR', { hour12: false }),
     timestamp: agora.toISOString(),
@@ -332,7 +402,6 @@ app.get('/admin', apenasTI, (req, res) => {
   res.render('admin', { usuario: req.session.user });
 });
 
-// NOVA ABA EXCLUSIVA PARA ADMIN TI: LOGS & AUDITORIA ESTILO WINDOWS EVENT VIEWER
 app.get('/admin/logs', apenasTI, (req, res) => {
   registrarAuditoria({
     nivel: 'Informação',
